@@ -9,7 +9,10 @@
 #define BUFFER_SIZE 4096
 #define CSV_FILE "datos.csv"
 
-// Estructura de lectura con buffer interno para evitar llamadas recv() de 1 byte
+/* 1. ESTRUCTURAS DE CONTROL:
+ * - conn_t: buffer intermedio para leer bloques grandes del socket TCP y evitar
+ *   múltiples syscalls recv() de 1 byte en strace.
+ * - client_info_t: empaqueta el FD y la IP del cliente para pasarlos al hilo hijo. */
 typedef struct {
     int fd;
     char buf[BUFFER_SIZE];
@@ -17,7 +20,6 @@ typedef struct {
     size_t end;
 } conn_t;
 
-// Estructura para pasar datos al hilo trabajador
 typedef struct {
     int client_fd;
     struct sockaddr_in client_addr;
@@ -29,7 +31,8 @@ void conn_init(conn_t *c, int fd) {
     c->end = 0;
 }
 
-// Envía todos los bytes asegurando que no queden envíos parciales en TCP
+/* 2. ENVÍO CONFIABLE SOBRE FLUJO TCP:
+ * Garantiza que todos los bytes se transmitan aunque send() realice envíos parciales. */
 int send_all(int sockfd, const char *buf, size_t len) {
     size_t total = 0;
     while (total < len) {
@@ -40,14 +43,16 @@ int send_all(int sockfd, const char *buf, size_t len) {
     return 0;
 }
 
-// Lee bloques grandes de TCP (limpio en strace) y extrae una línea completa hasta '\n'
+/* 3. DELIMITACIÓN DE MENSAJES EN FLUJO DE BYTES:
+ * Como TCP no preserva límites de mensajes, reconstruye comandos completos
+ * buscando el carácter '\n' dentro del buffer interno. */
 ssize_t recv_line(conn_t *c, char *out, size_t max_len) {
     size_t out_idx = 0;
     while (out_idx < max_len - 1) {
         if (c->start == c->end) {
             ssize_t n = recv(c->fd, c->buf, sizeof(c->buf), 0);
-            if (n == 0) return (out_idx > 0) ? (ssize_t)out_idx : 0; // Desconexión remota
-            if (n < 0) return -1; // Error o desconexión abrupta
+            if (n == 0) return (out_idx > 0) ? (ssize_t)out_idx : 0; // EOF: cierre ordenado
+            if (n < 0) return -1; // Error o caída abrupta
             c->start = 0;
             c->end = (size_t)n;
         }
@@ -59,7 +64,9 @@ ssize_t recv_line(conn_t *c, char *out, size_t max_len) {
     return (ssize_t)out_idx;
 }
 
-// Búsqueda secuencial en disco sin cargar el archivo completo en RAM
+/* 4. CONSULTA SECUENCIAL EN DISCO (SIN CARGAR CSV EN RAM):
+ * Cada hilo abre su propio flujo FILE* (thread-safe), lee línea por línea con fgets(),
+ * separa columnas con strtok_r() (reentrante) y envía coincidencias al cliente. */
 void buscar_en_csv(int client_fd, int columna_objetivo, const char *criterio) {
     FILE *fp = fopen(CSV_FILE, "r");
     if (!fp) {
@@ -72,8 +79,7 @@ void buscar_en_csv(int client_fd, int columna_objetivo, const char *criterio) {
     char linea_copia[BUFFER_SIZE];
     int encontrados = 0;
 
-    // Descartar encabezado del CSV
-    if (fgets(linea, sizeof(linea), fp) == NULL) {
+    if (fgets(linea, sizeof(linea), fp) == NULL) { // Saltar encabezados
         fclose(fp);
         send_all(client_fd, "SIN_RESULTADOS\nFIN_RESPUESTA\n", 29);
         return;
@@ -91,9 +97,7 @@ void buscar_en_csv(int client_fd, int columna_objetivo, const char *criterio) {
 
         while ((token = strtok_r(rest, ",", &rest)) != NULL) {
             if (col_actual == columna_objetivo) {
-                if (strstr(token, criterio) != NULL) {
-                    coincide = 1;
-                }
+                if (strstr(token, criterio) != NULL) coincide = 1;
                 break;
             }
             col_actual++;
@@ -110,13 +114,13 @@ void buscar_en_csv(int client_fd, int columna_objetivo, const char *criterio) {
 
     fclose(fp);
 
-    if (encontrados == 0) {
-        send_all(client_fd, "SIN_RESULTADOS\n", 15);
-    }
+    if (encontrados == 0) send_all(client_fd, "SIN_RESULTADOS\n", 15);
     send_all(client_fd, "FIN_RESPUESTA\n", 14);
 }
 
-// Hilo de atención independiente por cliente
+/* 5. RUTINA DEL HILO TRABAJADOR (CONCURRENCIA):
+ * Atiende en bucle a un único cliente hasta que envíe 'SALIR' o se desconecte.
+ * Libera la memoria dinámica (info) al iniciar y cierra su FD al terminar. */
 void *atender_cliente(void *arg) {
     client_info_t *info = (client_info_t *)arg;
     int client_fd = info->client_fd;
@@ -124,7 +128,7 @@ void *atender_cliente(void *arg) {
     inet_ntop(AF_INET, &(info->client_addr.sin_addr), ip_str, INET_ADDRSTRLEN);
     int puerto_cli = ntohs(info->client_addr.sin_port);
 
-    free(info); // Liberación de memoria dinámica
+    free(info);
 
     conn_t conn;
     conn_init(&conn, client_fd);
@@ -167,13 +171,16 @@ void *atender_cliente(void *arg) {
     return NULL;
 }
 
+/* 6. HILO PRINCIPAL (DESPACHADOR DE CONEXIONES):
+ * Configura el socket pasivo (socket -> bind -> listen) y entra en un ciclo
+ * bloqueante en accept(), delegando cada nuevo cliente a un hilo desvinculado. */
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Uso: %s <puerto>\n", argv[0]);
         exit(EXIT_FAILURE);
     }
 
-    signal(SIGPIPE, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN); // Evita que la caída abrupta de un cliente mate al servidor
 
     int puerto = atoi(argv[1]);
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -233,7 +240,7 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        pthread_detach(tid);
+        pthread_detach(tid); // El kernel reclama recursos del hilo al finalizar sin join
     }
 
     close(server_fd);
