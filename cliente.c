@@ -7,6 +7,8 @@
 
 #define BUFFER_SIZE 4096
 
+/* 1. CAPA DE TRANSPORTE (MISMA LÓGICA DE FLUJO TCP QUE EL SERVIDOR):
+ * conn_t, send_all y recv_line garantizan envío íntegro y lectura delimitada por '\n'. */
 typedef struct {
     int fd;
     char buf[BUFFER_SIZE];
@@ -57,6 +59,8 @@ int main(int argc, char *argv[]) {
     const char *host = argv[1];
     const char *puerto = argv[2];
 
+    /* 2. RESOLUCIÓN DE DIRECCIÓN Y CONEXIÓN TCP:
+     * getaddrinfo() traduce IP o dominio; socket() + connect() ejecutan el 3-way handshake. */
     struct addrinfo hints, *res, *p;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -72,9 +76,7 @@ int main(int argc, char *argv[]) {
         sockfd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (sockfd < 0) continue;
 
-        if (connect(sockfd, p->ai_addr, p->ai_addrlen) == 0) {
-            break;
-        }
+        if (connect(sockfd, p->ai_addr, p->ai_addrlen) == 0) break;
         close(sockfd);
         sockfd = -1;
     }
@@ -87,7 +89,6 @@ int main(int argc, char *argv[]) {
 
     conn_t conn;
     conn_init(&conn, sockfd);
-
     printf("Conectado exitosamente a %s:%s\n", host, puerto);
 
     int opcion = 0;
@@ -95,6 +96,8 @@ int main(int argc, char *argv[]) {
     char mensaje[BUFFER_SIZE];
     char respuesta[BUFFER_SIZE];
 
+    /* 3. BUCLE INTERACTIVO DE CONSULTAS (SESIÓN PERSISTENTE):
+     * Permite enviar múltiples consultas sobre el mismo socket TCP hasta elegir Salir. */
     while (1) {
         printf("\n--- MENÚ DE CONSULTAS ---\n");
         printf("1. Buscar por Producto/Nombre (Columna 1)\n");
@@ -129,6 +132,8 @@ int main(int argc, char *argv[]) {
                 break;
             }
 
+            /* 4. RECEPCIÓN DE RESULTADOS HASTA MARCA DE FIN:
+             * Lee líneas del servidor hasta recibir la palabra clave 'FIN_RESPUESTA'. */
             printf("\n--- RESULTADOS ---\n");
             int contador = 0;
             while (1) {
@@ -138,9 +143,7 @@ int main(int argc, char *argv[]) {
                     close(sockfd);
                     exit(EXIT_FAILURE);
                 }
-                if (strcmp(respuesta, "FIN_RESPUESTA") == 0) {
-                    break;
-                }
+                if (strcmp(respuesta, "FIN_RESPUESTA") == 0) break;
                 if (strcmp(respuesta, "SIN_RESULTADOS") == 0) {
                     printf("No se encontraron registros que coincidan con '%s'.\n", criterio);
                 } else {
@@ -148,9 +151,7 @@ int main(int argc, char *argv[]) {
                     printf(" -> %s\n", respuesta);
                 }
             }
-            if (contador > 0) {
-                printf("Total de registros encontrados: %d\n", contador);
-            }
+            if (contador > 0) printf("Total de registros encontrados: %d\n", contador);
         } else {
             printf("Opción no válida.\n");
         }
